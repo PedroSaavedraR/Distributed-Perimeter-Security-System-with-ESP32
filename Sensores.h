@@ -3,7 +3,9 @@
 
 class GestorSensores {
 public:
-  const int PIN_LDR     = 4;
+  // La LDR debe ir en un pin ADC1: ADC2 (p. ej. GPIO 4) no se puede leer con Wi-Fi/ESP-NOW activo.
+  const int PIN_LDR     = 34;  // ADC1, solo entrada
+  const int PIN_LASER   = 18;
   const int PIN_BUZZER  = 15;
   const int PIN_US_TRIG = 19;
   const int PIN_US_ECHO = 23;
@@ -13,10 +15,12 @@ public:
 
   void begin() {
     pinMode(PIN_LDR, INPUT);
+    pinMode(PIN_LASER, OUTPUT);
     pinMode(PIN_BUZZER, OUTPUT);
     pinMode(PIN_US_TRIG, OUTPUT);
     pinMode(PIN_US_ECHO, INPUT);
 
+    digitalWrite(PIN_LASER, LOW);
     digitalWrite(PIN_BUZZER, LOW);
     digitalWrite(PIN_US_TRIG, LOW);
   }
@@ -40,5 +44,9 @@ public:
 
   void setBuzzer(bool encendido) {
     digitalWrite(PIN_BUZZER, encendido ? HIGH : LOW);
+  }
+
+  void setLaser(bool encendido) {
+    digitalWrite(PIN_LASER, encendido ? HIGH : LOW);
   }
 };

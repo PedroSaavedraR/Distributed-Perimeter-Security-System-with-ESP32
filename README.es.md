@@ -6,18 +6,18 @@
 
 El diseño utiliza comunicación directa mediante **ESP-NOW** en la capa de enlace de datos, descubrimiento de pares, elección determinista de roles basada en las direcciones MAC de hardware del ESP32 y degradación gradual cuando un par deja de estar disponible. Cada nodo puede funcionar de forma independiente, sin depender de un servidor central.
 
-> **Estado de la implementación:** Este repositorio contiene actualmente un prototipo básico de firmware. El código todavía no implementa todo el diseño descrito a continuación: no incluye elección de líder basada en MAC ni gestión de latidos, el descubrimiento se inicia al pulsar el botón GPIO 12 y el firmware arranca en modo autónomo. Consulta [Firmware actual y diferencias con el diseño](#firmware-actual-y-diferencias-con-el-diseño) antes de construir el sistema completo.
+> **Estado de la implementación:** El firmware implementa el descubrimiento de pares, la elección de líder por MAC, los latidos con timeout y el control del láser. Consulta [Firmware actual y diferencias con el diseño](#firmware-actual-y-diferencias-con-el-diseño) para ver los detalles.
 
 ## Características principales
 
 - **Topología simétrica:** Ambos nodos usan el mismo firmware y no necesitan un servidor central.
 - **Descubrimiento dinámico:** Los nodos pueden detectar un par después del arranque o de una reconexión.
-- **Roles deterministas:** La regla prevista compara las direcciones MAC de hardware; el nodo con la dirección mayor asume el rol de líder.
+- **Roles deterministas:** Se comparan las direcciones MAC de hardware; el nodo con la dirección mayor asume el rol de líder.
 - **Degradación gradual:**
   - **Modo colaborativo (barrera óptica):** Cuando los nodos están enlazados, el líder emite un haz láser y el seguidor lo supervisa con una fotorresistencia LDR.
   - **Modo autónomo (detección volumétrica):** Si no se encuentra un par o los latidos expiran después de más de 3,5 segundos, el nodo vigila la proximidad con un sensor ultrasónico (distancia menor que 80 cm).
 - **Interfaz local:** Una pantalla OLED SSD1306 por I2C muestra el modo operativo, las lecturas de sensores y el estado de alarma.
-- **Lectura analógica compatible con la radio:** El diseño indica usar pines ADC1 para los sensores analógicos, evitando el conflicto entre ADC2 y Wi-Fi descrito más abajo.
+- **Lectura analógica compatible con la radio:** La LDR se lee en un pin ADC1 (GPIO 34), evitando el conflicto entre ADC2 y Wi-Fi descrito más abajo.
 
 ## Hardware y asignación de pines
 
@@ -26,7 +26,7 @@ El diseño utiliza comunicación directa mediante **ESP-NOW** en la capa de enla
 | Pantalla OLED SSD1306 | SDA | 21 | I2C |
 | Pantalla OLED SSD1306 | SCL | 22 | I2C |
 | Pantalla OLED SSD1306 | VCC / GND | 3V3 / GND | Lógica de 3,3 V |
-| Divisor de tensión de la LDR (10 kΩ) | Señal | 4* | Entrada analógica en el firmware actual |
+| Divisor de tensión de la LDR (10 kΩ) | Señal | 34 | Entrada analógica ADC1 (solo entrada) |
 | Buzzer activo | `+` / `-` | 15 / GND | Salida digital; control directo por nivel lógico |
 | Sensor ultrasónico HC-SR04 | TRIG | 19 | Pulso de disparo de 10 µs |
 | Sensor ultrasónico HC-SR04 | ECHO | 23 | Medición del ancho del pulso |
@@ -35,12 +35,12 @@ El diseño utiliza comunicación directa mediante **ESP-NOW** en la capa de enla
 
 **Notas importantes sobre el hardware**
 
-- **GPIO 4 pertenece a ADC2**, no a ADC1. El firmware actual lee la LDR en GPIO 4, lo que entra en conflicto con el objetivo de usar ADC1 mientras Wi-Fi/ESP-NOW está activo. Para cumplirlo, conecta la señal de la LDR a una entrada ADC1 disponible (por ejemplo, GPIO 34) y actualiza `PIN_LDR` en `Sensores.h`. GPIO 34 es solo de entrada.
+- **La LDR debe ir en un pin ADC1.** Los pines ADC2 (como GPIO 4, usado en versiones anteriores) no se pueden leer mientras Wi-Fi/ESP-NOW está activo. El firmware usa GPIO 34; si cambias el cableado, actualiza `PIN_LDR` en `Sensores.h`.
 - La salida `ECHO` del HC-SR04 normalmente es de 5 V. Usa un divisor de tensión o un conversor de nivel para que el GPIO del ESP32 no reciba más de 3,3 V.
 - Evita pulsar el botón de búsqueda durante el arranque del ESP32.
 - Usa circuitos adecuados de limitación de corriente o controladores para el diodo láser y el buzzer; no alimentes cargas directamente desde un GPIO del ESP32 salvo que sus requisitos eléctricos lo permitan.
 
-## Operación distribuida prevista
+## Operación distribuida
 
 ```mermaid
 flowchart TD
@@ -51,13 +51,18 @@ flowchart TD
     D -->|Botón de búsqueda en GPIO 12| B
 ```
 
-1. **Descubrimiento:** Los nodos transmiten tramas `MSG_DESCUBRIMIENTO` por broadcast a `FF:FF:FF:FF:FF:FF` durante tres segundos.
+1. **Descubrimiento:** Al arrancar (o al pulsar el botón) el nodo transmite tramas `MSG_DESCUBRIMIENTO` por broadcast a `FF:FF:FF:FF:FF:FF` durante tres segundos. El enlace usa un saludo en tres pasos:
+   1. El nodo A envía `MSG_DESCUBRIMIENTO` por broadcast.
+   2. Un nodo B que lo recibe, aunque esté en modo autónomo, se ofrece con `MSG_RESPUESTA`, pero **todavía no se enlaza**.
+   3. A acepta la primera respuesta que le llega y envía a B su primer `MSG_HEARTBEAT`; al recibirlo, B se enlaza.
+
+   Si responden varios nodos, solo se enlaza el aceptado. Los demás siguen en su modo sin cambios y su oferta caduca a los 2500 ms; mientras tanto ignoran a cualquier otro nodo.
 2. **Convergencia y elección de rol:** Después de detectar un par, los nodos comparan sus direcciones MAC:
 
    `Líder = max(MAC_A, MAC_B)`
 
-3. **Operación colaborativa:** El líder mantiene encendido el láser y envía `MSG_HEARTBEAT` cada 1000 ms. El seguidor supervisa la LDR y reinicia su temporizador de vigilancia.
-4. **Gestión de fallos:** Si no llega ningún latido durante más de 3500 ms, el seguidor declara que el líder no está disponible y cambia a la vigilancia ultrasónica autónoma.
+3. **Operación colaborativa:** El líder mantiene encendido el láser y el seguidor supervisa la LDR. Ambos envían `MSG_HEARTBEAT` cada 1000 ms; el seguidor incluye su estado de alarma y lo envía al instante cuando cambia, de modo que el buzzer suena en los dos nodos.
+4. **Gestión de fallos:** Si no llega ningún latido durante más de 3500 ms, el nodo declara que su par no está disponible, apaga el láser y cambia a la vigilancia ultrasónica autónoma. Esto aplica tanto al líder como al seguidor.
 5. **Operación autónoma:** Un objeto a menos de 80 cm activa la alarma. El botón de GPIO 12 permite iniciar una nueva búsqueda.
 
 ## Dependencias de software
@@ -70,20 +75,23 @@ Instala estas bibliotecas desde el Gestor de Bibliotecas de Arduino IDE:
 
 ## Estructura del proyecto
 
-Los archivos que actualmente existen en este repositorio son:
-
 ```text
 DetectorLaser/
-├── DetectorLaser.ino   # Bucle principal, modos operativos y prototipo de descubrimiento ESP-NOW
+├── DetectorLaser.ino   # Bucle principal, modos, descubrimiento, elección de líder y latidos
+├── ClusterProtocol.h    # Tramas ESP-NOW, tiempos del clúster y regla de elección
 ├── Pantalla.h           # Interfaz de pantalla SSD1306
-└── Sensores.h           # LDR, HC-SR04 y buzzer activo
+└── Sensores.h           # LDR, láser, HC-SR04 y buzzer activo
 ```
 
-El diseño completo también contempla `ClusterManager.h`, `ClusterManager.cpp` y `ClusterProtocol.h` para gestionar el estado del clúster, los latidos, la elección por MAC y las tramas de red empaquetadas. Esos archivos **todavía no están presentes** en este repositorio.
+La lógica del clúster vive en `DetectorLaser.ino`; el diseño original contemplaba separarla en `ClusterManager.h`/`.cpp`.
 
 ## Firmware actual y diferencias con el diseño
 
-El sketch actual se inicializa en modo autónomo. Al pulsar el botón GPIO 12 comienza una búsqueda de tres segundos; se emiten mensajes de descubrimiento y se registran los pares recibidos. El código actual aún no envía latidos, elige un líder, cambia a modo colaborativo al detectar un par ni aplica el tiempo de espera de 3,5 segundos. El flujo y el comportamiento descritos arriba documentan el diseño previsto; no todas esas funciones están implementadas en el firmware actual.
+El firmware implementa el flujo descrito arriba. Diferencias y limitaciones conocidas:
+
+- Ambos nodos envían latidos (no solo el líder), así que los dos detectan la caída del otro.
+- Un clúster se forma solo entre dos nodos; los descubrimientos de terceros se ignoran mientras hay un par enlazado.
+- Tras caer a modo autónomo, el nodo vuelve a colaborativo en cuanto el otro nodo inicia una búsqueda (por reinicio o botón).
 
 ## Puesta en marcha
 
@@ -93,6 +101,4 @@ El sketch actual se inicializa en modo autónomo. Al pulsar el botón GPIO 12 co
 4. Instala las dependencias de software indicadas arriba.
 5. Sube el firmware al nodo o a los nodos ESP32.
 6. Abre el monitor serie a **115200 baudios**.
-7. El firmware actual arranca en modo autónomo. Pulsa el botón conectado a GPIO 12 para iniciar el descubrimiento de pares.
-
-El sistema completo previsto debería pasar a modo autónomo si no encuentra un par después de tres segundos, y a modo colaborativo cuando se enlacen dos nodos. Para esas transiciones hace falta la funcionalidad de roles distribuidos y latidos que, como se indicó, aún no está implementada.
+7. Al arrancar, el nodo busca un par durante tres segundos. Si lo encuentra pasa a modo colaborativo (el monitor serie muestra el rol LIDER o SEGUIDOR); si no, pasa a modo autónomo. Pulsa el botón de GPIO 12 para repetir la búsqueda.

@@ -39,9 +39,11 @@ public:
     // Datos del sensor según modo
     _display.setTextSize(1);
     _display.setCursor(0, 48);
-    if (strcmp(modo, "COLABORATIVO") == 0) {
+    if (strcmp(modo, "SEGUIDOR") == 0) {
       _display.print("LDR: ");
       _display.print(valorSensor);
+    } else if (strcmp(modo, "LIDER") == 0) {
+      _display.print("Laser: ON");
     } else if (strcmp(modo, "AUTONOMO") == 0) {
       _display.print("Distancia: ");
       _display.print(valorSensor);
