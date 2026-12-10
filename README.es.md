@@ -17,6 +17,7 @@ El diseño utiliza comunicación directa mediante **ESP-NOW** en la capa de enla
   - **Modo colaborativo (barrera óptica):** Cuando los nodos están enlazados, el líder emite un haz láser y el seguidor lo supervisa con una fotorresistencia LDR.
   - **Modo autónomo (detección volumétrica):** Si no se encuentra un par o los latidos expiran después de más de 3,5 segundos, el nodo vigila la proximidad con un sensor ultrasónico (distancia menor que 80 cm).
 - **Interfaz local:** Una pantalla OLED SSD1306 por I2C muestra el modo operativo, las lecturas de sensores y el estado de alarma.
+- **Monitorización por MQTT:** El líder publica el estado de todos los nodos en un broker MQTT y acepta comandos. Permite recibir avisos de alarma en el móvil.
 - **Lectura analógica compatible con la radio:** La LDR se lee en un pin ADC1 (GPIO 34), evitando el conflicto entre ADC2 y Wi-Fi descrito más abajo.
 
 ## Hardware y asignación de pines
@@ -65,12 +66,47 @@ flowchart TD
 4. **Gestión de fallos:** Si no llega ningún latido durante más de 3500 ms, el nodo declara que su par no está disponible, apaga el láser y cambia a la vigilancia ultrasónica autónoma. Esto aplica tanto al líder como al seguidor.
 5. **Operación autónoma:** Un objeto a menos de 80 cm activa la alarma. El botón de GPIO 12 permite iniciar una nueva búsqueda.
 
+## Monitorización por MQTT
+
+El estado del sistema se publica en un broker MQTT, por defecto el público `broker.hivemq.com:1883`. La publicación está centralizada en el **líder**:
+
+- **Dos nodos enlazados:** el seguidor envía su estado (alarma y lectura de la LDR) al líder en cada latido, y solo el líder publica. El mensaje incluye los dos nodos.
+- **Un nodo solo** (modo autónomo o buscando par): publica su propio estado.
+
+Si el líder cae, el seguidor pasa a modo autónomo y empieza a publicar él.
+
+### Configuración
+
+Copia `DetectorLaser/secretos.example.h` como `DetectorLaser/secretos.h` y rellena:
+
+| Constante | Significado |
+|---|---|
+| `WIFI_SSID`, `WIFI_CLAVE` | Red Wi-Fi con internet. Los dos nodos deben usar la misma, porque ESP-NOW funciona en el canal del router. Con `WIFI_SSID ""` no se usa router ni MQTT, y ESP-NOW usa el canal 1. |
+| `MQTT_BROKER`, `MQTT_PUERTO` | Broker MQTT. |
+| `MQTT_PREFIJO` | Prefijo de todos los temas. En un broker público cualquiera que lo conozca puede leer y enviar comandos, así que debe ser largo y aleatorio. |
+
+`secretos.h` está en `.gitignore` y no se sube al repositorio.
+
+### Temas
+
+| Tema | Contenido |
+|---|---|
+| `<prefijo>/estado` | JSON con el modo del sistema, la alarma global y un objeto por nodo (rol, MAC, sensor, lectura, láser y tiempo desde el último latido). Retenido; se publica cada segundo y al cambiar la alarma. |
+| `<prefijo>/alarma` | `1` o `0`. Retenido; se publica al cambiar. Pensado para notificaciones. |
+| `<prefijo>/nodo/<MAC>/online` | `1` al conectar. Si el nodo se cae, el broker publica `0` (último deseo o LWT). |
+| `<prefijo>/cmd` | Comandos hacia el sistema. `buscar` inicia una búsqueda de par, igual que el botón. |
+
+Para recibir avisos en el móvil, suscríbete a `<prefijo>/alarma` con una app MQTT (por ejemplo, IoT MQTT Panel o MQTT Dash) y configura una notificación cuando el valor sea `1`. Desde el PC puedes probarlo con `mosquitto_sub -h broker.hivemq.com -t '<prefijo>/#' -v`.
+
+El trabajo de red se hace en una tarea propia de FreeRTOS, de modo que una conexión lenta con el broker no retrasa los latidos ni la lectura de sensores.
+
 ## Dependencias de software
 
 Instala estas bibliotecas desde el Gestor de Bibliotecas de Arduino IDE:
 
 - **Adafruit SSD1306** 2.5.x o superior
 - **Adafruit GFX Library** 1.11.x o superior
+- **PubSubClient** (Nick O'Leary) 2.8 o superior
 - **Paquete de placas ESP32 de Espressif Systems** 2.0.x o superior
 
 ## Estructura del proyecto
@@ -80,7 +116,10 @@ DetectorLaser/
 ├── DetectorLaser.ino   # Bucle principal, modos, descubrimiento, elección de líder y latidos
 ├── ClusterProtocol.h    # Tramas ESP-NOW, tiempos del clúster y regla de elección
 ├── Pantalla.h           # Interfaz de pantalla SSD1306
-└── Sensores.h           # LDR, láser, HC-SR04 y buzzer activo
+├── Sensores.h           # LDR, láser, HC-SR04 y buzzer activo
+├── MqttEstado.h         # Publicación del estado por MQTT (tarea FreeRTOS)
+├── secretos.example.h   # Plantilla de credenciales Wi-Fi y MQTT
+└── secretos.h           # Tus credenciales (no se sube al repositorio)
 ```
 
 La lógica del clúster vive en `DetectorLaser.ino`; el diseño original contemplaba separarla en `ClusterManager.h`/`.cpp`.
@@ -98,7 +137,7 @@ El firmware implementa el flujo descrito arriba. Diferencias y limitaciones cono
 1. Conecta los componentes según la tabla de pines y las notas de hardware.
 2. Abre `DetectorLaser.ino` en la carpeta `DetectorLaser` con Arduino IDE.
 3. Selecciona la placa adecuada, por ejemplo **ESP32 Dev Module**.
-4. Instala las dependencias de software indicadas arriba.
+4. Instala las dependencias de software indicadas arriba y crea `secretos.h` a partir de `secretos.example.h` (ver [Monitorización por MQTT](#monitorización-por-mqtt)).
 5. Sube el firmware al nodo o a los nodos ESP32.
-6. Abre el monitor serie a **115200 baudios**.
+6. Abre el monitor serie a **115200 baudios**. El monitor serie muestra la conexión al router (IP y canal) y al broker MQTT.
 7. Al arrancar, el nodo busca un par durante tres segundos. Si lo encuentra pasa a modo colaborativo (el monitor serie muestra el rol LIDER o SEGUIDOR); si no, pasa a modo autónomo. Pulsa el botón de GPIO 12 para repetir la búsqueda.

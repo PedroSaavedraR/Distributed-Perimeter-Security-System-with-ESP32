@@ -14,9 +14,11 @@ enum TipoMensaje : uint8_t {
 };
 
 // Trama de red. La MAC de origen se toma de la cabecera ESP-NOW (src_addr).
+// En los latidos el seguidor envía su estado al líder, que lo publica por MQTT.
 typedef struct __attribute__((packed)) {
   uint8_t tipo;    // TipoMensaje
   uint8_t alarma;  // 1 si el emisor detecta intrusión (solo lo usa el seguidor)
+  int16_t valor;   // Lectura del sensor del emisor (LDR en el seguidor; 0 en el líder)
 } Mensaje;
 
 // Temporización del clúster
@@ -26,6 +28,10 @@ const unsigned long TIMEOUT_LATIDO_MS   = 3500;
 // Tiempo que un nodo espera confirmación tras ofrecerse. Supera el periodo de latido
 // para que, si se pierde el primer latido, el siguiente aún confirme el enlace.
 const unsigned long TIMEOUT_OFERTA_MS   = 2500;
+
+// Red: ESP-NOW usa el canal del router. Sin router configurado, todos usan este canal fijo.
+const uint8_t       CANAL_SIN_ROUTER    = 1;
+const unsigned long TIMEOUT_WIFI_MS     = 10000;  // espera máxima al router en el arranque
 
 // Elección determinista: Líder = max(MAC_A, MAC_B).
 // memcmp compara byte a byte desde el más significativo, igual que el valor numérico de la MAC.
