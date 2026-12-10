@@ -14,7 +14,7 @@ GestorMqtt mqtt;
 const int PIN_BOTON = 12;
 
 // Estados
-enum ModoOperacion { BUSCANDO, COLABORATIVO, AUTONOMO };
+enum ModoOperacion { BUSCANDO, COLABORATIVO, AUTONOMO, CALIBRANDO };
 ModoOperacion modoActual = BUSCANDO;
 
 // Red
@@ -24,9 +24,19 @@ bool soyLider = false;
 
 // Tiempos y estado del bucle principal
 unsigned long tInicioBusqueda = 0;
+unsigned long tUltimaRebusqueda = 0;  // último descubrimiento enviado en modo autónomo
 unsigned long tUltimoLatidoEnviado = 0;
 bool alarmaLocalAnterior = false;
 int estadoBotonAnterior = HIGH;
+unsigned long tUltimaPulsacion = 0;
+const unsigned long ANTIRREBOTE_MS = 250;
+
+// Modo calibración (botón de GPIO 12). Fase 1: medir con el haz recibido; fase 2: con el haz
+// cortado; fase 3: mostrar el resultado unos segundos y volver a buscar par.
+int faseCalibracion = 1;
+int luzCalibracion = 0;
+unsigned long tResultadoCalibracion = 0;
+const unsigned long DURACION_RESULTADO_MS = 4000;
 
 // Última lectura, para publicarla por MQTT
 bool alarmaActual = false;
@@ -46,9 +56,13 @@ bool parValido = false;
 unsigned long tUltimoLatidoRecibido = 0;
 bool alarmaRemota = false;
 int valorRemoto = 0;  // Lectura del sensor del par (la LDR del seguidor, para la web del líder)
+uint32_t uptimeRemoto = 0;      // antigüedad del par según su última trama
+unsigned long tUptimeRemoto = 0; // cuándo recibimos esa trama (para extrapolar)
 bool candidatoPendiente = false;
 uint8_t candidatoTipo = 0;
 uint8_t macCandidato[6];
+uint32_t candidatoUptime = 0;
+unsigned long tCandidato = 0;
 
 void alRecibirDatos(const esp_now_recv_info_t *info, const uint8_t *datos, int len) {
   if (len != sizeof(Mensaje)) return;
@@ -65,12 +79,16 @@ void alRecibirDatos(const esp_now_recv_info_t *info, const uint8_t *datos, int l
       alarmaRemota = (msg.alarma != 0);
       valorRemoto = msg.valor;
     }
+    uptimeRemoto = msg.uptime;
+    tUptimeRemoto = millis();
   }
   // Lo relacionado con el enlace se procesa en loop() (aquí no se puede registrar peers ni enviar).
   // Los latidos del par ya enlazado no hace falta pasarlos.
   if (!candidatoPendiente && !(esDelPar && msg.tipo == MSG_HEARTBEAT)) {
     memcpy(macCandidato, origen, 6);
     candidatoTipo = msg.tipo;
+    candidatoUptime = msg.uptime;
+    tCandidato = millis();
     candidatoPendiente = true;
   }
   portEXIT_CRITICAL(&muxRx);
@@ -91,6 +109,7 @@ void enviarMensaje(const uint8_t* destino, TipoMensaje tipo, bool alarma, int va
   msg.tipo = tipo;
   msg.alarma = alarma ? 1 : 0;
   msg.valor = (int16_t)valor;
+  msg.uptime = millis();
   esp_now_send(destino, (uint8_t*)&msg, sizeof(Mensaje));
 }
 
@@ -110,6 +129,7 @@ const char* nombreModo() {
   switch (modoActual) {
     case BUSCANDO:     return "BUSCANDO";
     case COLABORATIVO: return soyLider ? "LIDER" : "SEGUIDOR";
+    case CALIBRANDO:   return "CALIBRANDO";
     default:           return "AUTONOMO";
   }
 }
@@ -140,7 +160,9 @@ void estadoJson(char* json, size_t tam) {
   portEXIT_CRITICAL(&muxRx);
 
   bool colaborativo = (modoActual == COLABORATIVO && enlazado);
-  const char* modoSistema = modoActual == BUSCANDO ? "BUSCANDO" : colaborativo ? "COLABORATIVO" : "AUTONOMO";
+  const char* modoSistema = modoActual == BUSCANDO   ? "BUSCANDO"
+                          : modoActual == CALIBRANDO ? "CALIBRANDO"
+                          : colaborativo             ? "COLABORATIVO" : "AUTONOMO";
 
   // Sensor propio: el seguidor usa la LDR, el nodo autónomo el ultrasonidos, el líder ninguno
   const char* sensorPropio = "";
@@ -214,22 +236,32 @@ void entrarAutonomo() {
 
   sensores.setLaser(false);
   modoActual = AUTONOMO;
+  tUltimaRebusqueda = millis();
   Serial.println("[CLUSTER] Modo AUTONOMO");
 }
 
-void entrarColaborativo(const uint8_t* mac) {
+// Aplica el rol: el líder emite el láser, el seguidor vigila con la LDR
+void aplicarRol(bool lider) {
+  soyLider = lider;
+  sensores.setLaser(lider);
+  sensores.setBuzzer(false);
+  alarmaLocalAnterior = false;
+}
+
+// uptimePar: antigüedad del par tal como llegó en su trama; tRecibido: cuándo llegó
+void entrarColaborativo(const uint8_t* mac, uint32_t uptimePar, unsigned long tRecibido) {
   portENTER_CRITICAL(&muxRx);
   memcpy(macPar, mac, 6);
   parValido = true;
   tUltimoLatidoRecibido = millis();
   alarmaRemota = false;
+  uptimeRemoto = uptimePar;
+  tUptimeRemoto = tRecibido;
   portEXIT_CRITICAL(&muxRx);
 
   hayOferta = false;
-  soyLider = esLider(macPropia, mac);
-  sensores.setLaser(soyLider);
-  sensores.setBuzzer(false);
-  alarmaLocalAnterior = false;
+  uint32_t uptimeParAhora = uptimePar + (millis() - tRecibido);
+  aplicarRol(esLider(millis(), macPropia, uptimeParAhora, mac));
   modoActual = COLABORATIVO;
 
   enviarMensaje(mac, MSG_HEARTBEAT, false);
@@ -237,13 +269,58 @@ void entrarColaborativo(const uint8_t* mac) {
 
   Serial.print("[CLUSTER] Enlazado con ");
   imprimirMac(mac);
+  Serial.printf(" (encendido: yo %lus, par %lus)", millis() / 1000, (unsigned long)(uptimeParAhora / 1000));
   Serial.println(soyLider ? " -> rol LIDER (laser ON)" : " -> rol SEGUIDOR (vigila LDR)");
+}
+
+// Modo calibración: el nodo sale del clúster y enciende su láser. Si se pone a calibrar
+// el otro nodo a la vez, los dos láseres quedan encendidos y se alinean los dos haces.
+void entrarCalibracion() {
+  portENTER_CRITICAL(&muxRx);
+  parValido = false;
+  candidatoPendiente = false;
+  portEXIT_CRITICAL(&muxRx);
+
+  hayOferta = false;
+  sensores.setLaser(true);
+  sensores.setBuzzer(false);
+  faseCalibracion = 1;
+  modoActual = CALIBRANDO;
+  Serial.printf("[CALIBRACION] Inicio (umbral actual %d). Apunta el haz a la LDR y pulsa el boton\n",
+                sensores.umbralLaser);
+}
+
+// Cada pulsación del botón en modo calibración avanza una fase
+void avanzarCalibracion() {
+  if (faseCalibracion == 1) {
+    luzCalibracion = sensores.leerLDRPromedio(64);
+    faseCalibracion = 2;
+    Serial.printf("[CALIBRACION] Haz recibido: %d. Corta el haz y pulsa el boton\n", luzCalibracion);
+  } else if (faseCalibracion == 2) {
+    int oscuro = sensores.leerLDRPromedio(64);
+    bool correcta = (luzCalibracion - oscuro) >= GestorSensores::DIFERENCIA_MINIMA_CALIBRACION;
+    int umbral = (luzCalibracion + oscuro) / 2;
+    if (correcta) {
+      sensores.guardarUmbral(umbral);
+      Serial.printf("[CALIBRACION] Haz cortado: %d -> umbral %d guardado\n", oscuro, umbral);
+    } else {
+      Serial.printf("[CALIBRACION] Haz cortado: %d. Diferencia menor que %d: se mantiene el umbral %d\n",
+                    oscuro, GestorSensores::DIFERENCIA_MINIMA_CALIBRACION, sensores.umbralLaser);
+    }
+    pantalla.mostrarResultadoCalibracion(correcta, luzCalibracion, oscuro, umbral);
+    faseCalibracion = 3;
+    tResultadoCalibracion = millis();
+  } else {
+    entrarBusqueda();  // pulsar durante el resultado: salir ya
+  }
 }
 
 // Atiende una trama de enlace apuntada por el callback (saludo en tres pasos, ver ClusterProtocol.h)
 void procesarCandidato() {
   uint8_t mac[6];
   uint8_t tipo;
+  uint32_t uptime;
+  unsigned long tRecibido;
 
   portENTER_CRITICAL(&muxRx);
   if (!candidatoPendiente) {
@@ -252,8 +329,12 @@ void procesarCandidato() {
   }
   memcpy(mac, macCandidato, 6);
   tipo = candidatoTipo;
+  uptime = candidatoUptime;
+  tRecibido = tCandidato;
   candidatoPendiente = false;
   portEXIT_CRITICAL(&muxRx);
+
+  if (modoActual == CALIBRANDO) return;  // fuera del clúster mientras se calibra
 
   if (modoActual == COLABORATIVO) {
     // Ya enlazados: solo se atiende al propio par si se ha reiniciado y vuelve a buscar.
@@ -284,12 +365,12 @@ void procesarCandidato() {
       // Paso 3: aceptar al primero que responde. entrarColaborativo() envía
       // de inmediato el latido que le confirma el enlace.
       registrarPeer(mac);
-      entrarColaborativo(mac);
+      entrarColaborativo(mac, uptime, tRecibido);
       break;
 
     case MSG_HEARTBEAT:
       // Paso 4: el nodo al que nos ofrecimos nos ha aceptado
-      if (esMiOferta) entrarColaborativo(mac);
+      if (esMiOferta) entrarColaborativo(mac, uptime, tRecibido);
       break;
   }
 }
@@ -323,12 +404,19 @@ void setup() {
 }
 
 void loop() {
-  // Flanco de bajada del botón, o comando "buscar" por MQTT: forzar nueva búsqueda
+  // Botón (flanco de bajada): entrar en calibración o avanzar a la siguiente fase
   int estadoBoton = digitalRead(PIN_BOTON);
-  if ((estadoBoton == LOW && estadoBotonAnterior == HIGH) || mqtt.comandoBuscar()) {
-    entrarBusqueda();
+  if (estadoBoton == LOW && estadoBotonAnterior == HIGH && millis() - tUltimaPulsacion > ANTIRREBOTE_MS) {
+    tUltimaPulsacion = millis();
+    if (modoActual == CALIBRANDO) avanzarCalibracion();
+    else entrarCalibracion();
   }
   estadoBotonAnterior = estadoBoton;
+
+  // Comando "buscar" por MQTT: forzar nueva búsqueda (también sale de la calibración)
+  if (mqtt.comandoBuscar()) {
+    entrarBusqueda();
+  }
 
   procesarCandidato();
 
@@ -346,11 +434,14 @@ void loop() {
     }
 
     case COLABORATIVO: {
-      unsigned long tUltimo;
+      unsigned long tUltimo, tUptime;
+      uint32_t uptimePar;
       bool remota;
       portENTER_CRITICAL(&muxRx);
       tUltimo = tUltimoLatidoRecibido;
       remota = alarmaRemota;
+      uptimePar = uptimeRemoto;
+      tUptime = tUptimeRemoto;
       portEXIT_CRITICAL(&muxRx);
 
       // Watchdog: el par ha dejado de responder
@@ -358,6 +449,16 @@ void loop() {
         Serial.println("[CLUSTER] Timeout de latidos: par no disponible");
         entrarAutonomo();
         break;
+      }
+
+      // Revisar el rol con la antigüedad que anuncia el par en cada latido. Normalmente no
+      // cambia; sí cuando el par se ha reiniciado y vuelto a enlazar antes de que saltara el
+      // timeout: su tiempo encendido vuelve a empezar y el liderazgo pasa a este nodo.
+      bool liderAhora = esLider(millis(), macPropia, uptimePar + (millis() - tUptime), macPar);
+      if (liderAhora != soyLider) {
+        aplicarRol(liderAhora);
+        Serial.println(soyLider ? "[CLUSTER] Cambio de rol -> LIDER (laser ON)"
+                                : "[CLUSTER] Cambio de rol -> SEGUIDOR (vigila LDR)");
       }
 
       int lecturaLDR = 0;
@@ -385,7 +486,29 @@ void loop() {
       break;
     }
 
+    case CALIBRANDO: {
+      alarmaActual = false;
+      if (faseCalibracion == 3) {
+        // La pantalla de resultado ya está dibujada; volver al clúster al cabo de unos segundos
+        if (millis() - tResultadoCalibracion >= DURACION_RESULTADO_MS) entrarBusqueda();
+      } else {
+        int lectura = sensores.leerLDRPromedio();
+        valorSensorActual = lectura;
+        pantalla.mostrarCalibracion(faseCalibracion, lectura, sensores.umbralLaser, luzCalibracion);
+      }
+      delay(50);
+      break;
+    }
+
     case AUTONOMO: {
+      // Rebúsqueda periódica: si el enlace se perdió sin que nadie se reiniciara, ningún nodo
+      // volvería a buscar. Un descubrimiento suelto basta: si el otro nodo está en autónomo,
+      // se ofrece con MSG_RESPUESTA y procesarCandidato() completa el enlace sin salir de aquí.
+      if (millis() - tUltimaRebusqueda >= PERIODO_REBUSQUEDA_MS) {
+        enviarMensaje(broadcastAddress, MSG_DESCUBRIMIENTO, false);
+        tUltimaRebusqueda = millis();
+      }
+
       long distancia = sensores.medirDistanciaUltrasonidos();
       bool alarma = (distancia < sensores.UMBRAL_DISTANCIA_CM);
       alarmaActual = alarma;
@@ -400,6 +523,7 @@ void loop() {
   // Publicación centralizada: publica el líder o un nodo solo; el seguidor no
   static char json[TAM_JSON];
   estadoJson(json, sizeof(json));
-  bool publico = !(modoActual == COLABORATIVO && !soyLider);
+  // Mientras se calibra el nodo tampoco publica: está fuera del clúster
+  bool publico = !(modoActual == COLABORATIVO && !soyLider) && modoActual != CALIBRANDO;
   mqtt.actualizar(json, alarmaActual, publico);
 }

@@ -4,15 +4,15 @@
 
 [Leer en español](README.es.md)
 
-The design uses direct **ESP-NOW** communication at the data-link layer, peer discovery, deterministic role selection based on the ESP32 hardware MAC addresses, and graceful degradation when a peer is unavailable. Each node can operate independently, so the system does not depend on a central server.
+The design uses direct **ESP-NOW** communication at the data-link layer, peer discovery, sticky leader election (the node that has been powered on longest leads, with the MAC address as a tiebreaker), and graceful degradation when a peer is unavailable. Each node can operate independently, so the system does not depend on a central server.
 
-> **Implementation status:** The firmware implements peer discovery, MAC-based leader election, heartbeats with timeout, and laser control. See [Current firmware and design gaps](#current-firmware-and-design-gaps) for details.
+> **Implementation status:** The firmware implements peer discovery, sticky leader election, heartbeats with timeout, and laser control. See [Current firmware and design gaps](#current-firmware-and-design-gaps) for details.
 
 ## Key Features
 
 - **Symmetric topology:** Both nodes use the same firmware; neither requires a central server.
 - **Dynamic discovery:** Nodes can discover a peer after startup or after a reconnection.
-- **Deterministic roles:** The two hardware MAC addresses are compared; the node with the higher address becomes the leader.
+- **Sticky leader:** The node that has been powered on longest leads. A node that reboots and comes back joins as a follower without taking over from the current leader. If both started at almost the same time, the higher MAC address wins.
 - **Graceful degradation:**
   - **Collaborative mode (optical barrier):** When paired, the leader emits a laser beam and the follower monitors it with an LDR.
   - **Autonomous mode (volumetric detection):** If no peer is found or heartbeats time out after more than 3.5 seconds, the node monitors proximity with an ultrasonic sensor (distance below 80 cm).
@@ -31,14 +31,14 @@ The design uses direct **ESP-NOW** communication at the data-link layer, peer di
 | Active buzzer | `+` / `-` | 15 / GND | Digital output; direct logic-level control |
 | HC-SR04 ultrasonic sensor | TRIG | 19 | 10 µs trigger pulse |
 | HC-SR04 ultrasonic sensor | ECHO | 23 | Pulse-width measurement |
-| Search button | Signal | 12 | `INPUT_PULLUP`; connect to GND when pressed |
+| Calibration button | Signal | 12 | `INPUT_PULLUP`; connect to GND when pressed |
 | Laser diode (emitter) | Control | 18 | Digital output; points toward the peer node |
 
 **Important hardware notes**
 
 - **The LDR must use an ADC1 pin.** ADC2 pins (such as GPIO 4, used in earlier versions) cannot be read while Wi-Fi/ESP-NOW is active. The firmware uses GPIO 34; if you rewire it, update `PIN_LDR` in `Sensores.h`.
 - The HC-SR04 `ECHO` output is typically 5 V. Use a voltage divider or level shifter so the ESP32 GPIO receives no more than 3.3 V.
-- Avoid pressing the search button during ESP32 startup.
+- Avoid pressing the calibration button during ESP32 startup.
 - Provide suitable current limiting/driver circuitry for the laser diode and buzzer; do not power loads directly from an ESP32 GPIO unless their electrical requirements allow it.
 
 ## Distributed Operation
@@ -49,22 +49,39 @@ flowchart TD
     B -->|Peer discovered| C[Collaborative mode]
     B -->|Search timeout| D[Autonomous mode]
     C -->|Heartbeat timeout over 3500 ms| D
-    D -->|Search button on GPIO 12| B
+    C -->|Button on GPIO 12| E[Calibration]
+    D -->|Button on GPIO 12| E
+    E -->|Calibration finished| B
+    D -->|Discovery every 5 s answered by a peer| C
 ```
 
-1. **Discovery:** On startup (or when the button is pressed) a node broadcasts `MSG_DESCUBRIMIENTO` frames to `FF:FF:FF:FF:FF:FF` for three seconds. Pairing uses a three-way handshake:
+1. **Discovery:** On startup (and after a calibration or a `buscar` command) a node broadcasts `MSG_DESCUBRIMIENTO` frames to `FF:FF:FF:FF:FF:FF` for three seconds. Pairing uses a three-way handshake:
    1. Node A broadcasts `MSG_DESCUBRIMIENTO`.
    2. A node B that receives it, even in autonomous mode, offers itself with `MSG_RESPUESTA` but **does not pair yet**.
    3. A accepts the first response that arrives and sends B its first `MSG_HEARTBEAT`; when B receives it, B pairs.
 
    If several nodes respond, only the accepted one pairs. The others stay in their current mode and their offer expires after 2500 ms; until then they ignore any other node.
-2. **Convergence and role selection:** After discovering a peer, nodes compare their MAC addresses:
+2. **Convergence and role selection (sticky leader):** Every frame carries how long its sender has been powered on (`uptime`). The oldest node leads:
 
-   `Leader = max(MAC_A, MAC_B)`
+   `Leader = the node with the higher uptime; if they differ by less than 2000 ms, max(MAC_A, MAC_B)`
+
+   With two nodes this means the current leader keeps its role: it only loses it if it reboots or powers off, because the other node then becomes the oldest. The role is re-checked on every heartbeat, so it is also corrected if the peer reboots and pairs again before the timeout fires. Because the leader drives the laser and the follower watches the LDR, **both beams must be aligned** (each node's laser pointing at the other node's LDR).
 
 3. **Collaborative operation:** The leader keeps the laser on and the follower monitors the LDR. Both send `MSG_HEARTBEAT` every 1000 ms; the follower includes its alarm state and sends it immediately when it changes, so the buzzer sounds on both nodes.
 4. **Failure handling:** If no heartbeat arrives for more than 3500 ms, the node declares its peer unavailable, turns the laser off, and switches to autonomous ultrasonic monitoring. This applies to both leader and follower.
-5. **Autonomous operation:** An object closer than 80 cm triggers an alarm. A new search can be started with the GPIO 12 button.
+5. **Autonomous operation:** An object closer than 80 cm triggers an alarm.
+
+## Calibration and alignment
+
+The GPIO 12 button puts the node into **calibration mode**. It is used to measure each node's LDR and to align the beams:
+
+1. **Press the button on both nodes.** Each one leaves the cluster and turns its laser on, so both beams are on at the same time.
+2. **Step 1/2 (beam received):** the display shows the LDR reading in large digits and a bar with a mark at the current threshold. Move the other node's laser until the reading peaks, then press the button.
+3. **Step 2/2 (beam blocked):** block the beam and press the button.
+4. The node sets the threshold halfway between the two readings and **stores it in flash** (NVS), so it survives reboots. If the difference is below 300, it shows `ERROR` and keeps the previous threshold.
+5. After 4 s (or another press) it searches for a peer again.
+
+While calibrating, the node ignores other nodes and does not publish over MQTT. If it has never been calibrated, it uses the default threshold of 2900.
 
 ## MQTT Monitoring
 
@@ -94,7 +111,7 @@ Copy `DetectorLaser/secretos.example.h` to `DetectorLaser/secretos.h` and fill i
 | `<prefix>/estado` | JSON with the system mode, the overall alarm, and one object per node (role, MAC, sensor, reading, laser, and time since the last heartbeat). Retained; published every second and when the alarm changes. |
 | `<prefix>/alarma` | `1` or `0`. Retained; published when it changes. Intended for notifications. |
 | `<prefix>/nodo/<MAC>/online` | `1` on connect. If the node goes down, the broker publishes `0` (Last Will and Testament). |
-| `<prefix>/cmd` | Commands to the system. `buscar` starts a peer search, like the button. |
+| `<prefix>/cmd` | Commands to the system. `buscar` starts a peer search (it also leaves calibration mode). |
 
 To get phone notifications, subscribe to `<prefix>/alarma` with an MQTT app (for example, IoT MQTT Panel or MQTT Dash) and set a notification for the value `1`. From a PC you can test it with `mosquitto_sub -h broker.hivemq.com -t '<prefix>/#' -v`.
 
@@ -130,7 +147,7 @@ The firmware implements the flow described above. Known differences and limitati
 
 - Both nodes send heartbeats (not only the leader), so each one detects the loss of the other.
 - A cluster is formed by two nodes only; discovery frames from third nodes are ignored while a peer is paired.
-- After falling back to autonomous mode, a node returns to collaborative mode as soon as the other node starts a search (after a reboot or a button press).
+- In autonomous mode, a node broadcasts a discovery frame every 5 s (`PERIODO_REBUSQUEDA_MS`). If the link is lost without either node rebooting, for example because of interference, both nodes pair again on their own within seconds, with no button press.
 
 ## Getting Started
 
@@ -140,4 +157,5 @@ The firmware implements the flow described above. Known differences and limitati
 4. Install the software dependencies listed above and create `secretos.h` from `secretos.example.h` (see [MQTT Monitoring](#mqtt-monitoring)).
 5. Upload the firmware to the ESP32 node or nodes.
 6. Open the Serial Monitor at **115200 baud**. The Serial Monitor shows the router connection (IP and channel) and the MQTT broker connection.
-7. On startup the node searches for a peer for three seconds. If one is found it enters collaborative mode (the Serial Monitor shows the LIDER or SEGUIDOR role); otherwise it enters autonomous mode. Press the GPIO 12 button to search again.
+7. On startup the node searches for a peer for three seconds. If one is found it enters collaborative mode (the Serial Monitor shows the LIDER or SEGUIDOR role); otherwise it enters autonomous mode. To search again, send `buscar` over MQTT or reboot the node.
+8. Calibrate each node's LDR and align the beams (see [Calibration and alignment](#calibration-and-alignment)).

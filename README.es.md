@@ -4,15 +4,15 @@
 
 [Read this in English](README.md)
 
-El diseño utiliza comunicación directa mediante **ESP-NOW** en la capa de enlace de datos, descubrimiento de pares, elección determinista de roles basada en las direcciones MAC de hardware del ESP32 y degradación gradual cuando un par deja de estar disponible. Cada nodo puede funcionar de forma independiente, sin depender de un servidor central.
+El diseño utiliza comunicación directa mediante **ESP-NOW** en la capa de enlace de datos, descubrimiento de pares, elección de líder titular (lidera el nodo que lleva más tiempo encendido, con la MAC como desempate) y degradación gradual cuando un par deja de estar disponible. Cada nodo puede funcionar de forma independiente, sin depender de un servidor central.
 
-> **Estado de la implementación:** El firmware implementa el descubrimiento de pares, la elección de líder por MAC, los latidos con timeout y el control del láser. Consulta [Firmware actual y diferencias con el diseño](#firmware-actual-y-diferencias-con-el-diseño) para ver los detalles.
+> **Estado de la implementación:** El firmware implementa el descubrimiento de pares, la elección de líder titular, los latidos con timeout y el control del láser. Consulta [Firmware actual y diferencias con el diseño](#firmware-actual-y-diferencias-con-el-diseño) para ver los detalles.
 
 ## Características principales
 
 - **Topología simétrica:** Ambos nodos usan el mismo firmware y no necesitan un servidor central.
 - **Descubrimiento dinámico:** Los nodos pueden detectar un par después del arranque o de una reconexión.
-- **Roles deterministas:** Se comparan las direcciones MAC de hardware; el nodo con la dirección mayor asume el rol de líder.
+- **Líder titular (*sticky leader*):** Lidera el nodo que lleva más tiempo encendido. Un nodo que se reinicia y vuelve entra como seguidor, sin quitar el puesto al líder actual. Si arrancaron casi a la vez, gana la MAC mayor.
 - **Degradación gradual:**
   - **Modo colaborativo (barrera óptica):** Cuando los nodos están enlazados, el líder emite un haz láser y el seguidor lo supervisa con una fotorresistencia LDR.
   - **Modo autónomo (detección volumétrica):** Si no se encuentra un par o los latidos expiran después de más de 3,5 segundos, el nodo vigila la proximidad con un sensor ultrasónico (distancia menor que 80 cm).
@@ -31,14 +31,14 @@ El diseño utiliza comunicación directa mediante **ESP-NOW** en la capa de enla
 | Buzzer activo | `+` / `-` | 15 / GND | Salida digital; control directo por nivel lógico |
 | Sensor ultrasónico HC-SR04 | TRIG | 19 | Pulso de disparo de 10 µs |
 | Sensor ultrasónico HC-SR04 | ECHO | 23 | Medición del ancho del pulso |
-| Botón de búsqueda | Señal | 12 | `INPUT_PULLUP`; conectar a GND al pulsar |
+| Botón de calibración | Señal | 12 | `INPUT_PULLUP`; conectar a GND al pulsar |
 | Diodo láser (emisor) | Control | 18 | Salida digital; orientado hacia el nodo par |
 
 **Notas importantes sobre el hardware**
 
 - **La LDR debe ir en un pin ADC1.** Los pines ADC2 (como GPIO 4, usado en versiones anteriores) no se pueden leer mientras Wi-Fi/ESP-NOW está activo. El firmware usa GPIO 34; si cambias el cableado, actualiza `PIN_LDR` en `Sensores.h`.
 - La salida `ECHO` del HC-SR04 normalmente es de 5 V. Usa un divisor de tensión o un conversor de nivel para que el GPIO del ESP32 no reciba más de 3,3 V.
-- Evita pulsar el botón de búsqueda durante el arranque del ESP32.
+- Evita pulsar el botón de calibración durante el arranque del ESP32.
 - Usa circuitos adecuados de limitación de corriente o controladores para el diodo láser y el buzzer; no alimentes cargas directamente desde un GPIO del ESP32 salvo que sus requisitos eléctricos lo permitan.
 
 ## Operación distribuida
@@ -49,22 +49,39 @@ flowchart TD
     B -->|Par detectado| C[Modo colaborativo]
     B -->|Fin del tiempo de búsqueda| D[Modo autónomo]
     C -->|Sin latidos durante más de 3500 ms| D
-    D -->|Botón de búsqueda en GPIO 12| B
+    C -->|Botón en GPIO 12| E[Calibración]
+    D -->|Botón en GPIO 12| E
+    E -->|Fin de la calibración| B
+    D -->|Descubrimiento cada 5 s con respuesta de un par| C
 ```
 
-1. **Descubrimiento:** Al arrancar (o al pulsar el botón) el nodo transmite tramas `MSG_DESCUBRIMIENTO` por broadcast a `FF:FF:FF:FF:FF:FF` durante tres segundos. El enlace usa un saludo en tres pasos:
+1. **Descubrimiento:** Al arrancar (y al terminar una calibración o recibir el comando `buscar`) el nodo transmite tramas `MSG_DESCUBRIMIENTO` por broadcast a `FF:FF:FF:FF:FF:FF` durante tres segundos. El enlace usa un saludo en tres pasos:
    1. El nodo A envía `MSG_DESCUBRIMIENTO` por broadcast.
    2. Un nodo B que lo recibe, aunque esté en modo autónomo, se ofrece con `MSG_RESPUESTA`, pero **todavía no se enlaza**.
    3. A acepta la primera respuesta que le llega y envía a B su primer `MSG_HEARTBEAT`; al recibirlo, B se enlaza.
 
    Si responden varios nodos, solo se enlaza el aceptado. Los demás siguen en su modo sin cambios y su oferta caduca a los 2500 ms; mientras tanto ignoran a cualquier otro nodo.
-2. **Convergencia y elección de rol:** Después de detectar un par, los nodos comparan sus direcciones MAC:
+2. **Convergencia y elección de rol (líder titular):** Cada trama lleva el tiempo que lleva encendido su emisor (`uptime`). Lidera el nodo más antiguo:
 
-   `Líder = max(MAC_A, MAC_B)`
+   `Líder = el de mayor uptime; si se diferencian en menos de 2000 ms, max(MAC_A, MAC_B)`
+
+   Con dos nodos esto equivale a que el líder actual conserve el puesto: solo lo pierde si se reinicia o se apaga, porque entonces el otro pasa a ser el más antiguo. El rol se revisa en cada latido, así que también se corrige si el par se reinicia y se reenlaza antes de que salte el timeout. Como el líder emite el láser y el seguidor vigila con la LDR, **los dos haces deben estar alineados** (el láser de cada nodo apuntando a la LDR del otro).
 
 3. **Operación colaborativa:** El líder mantiene encendido el láser y el seguidor supervisa la LDR. Ambos envían `MSG_HEARTBEAT` cada 1000 ms; el seguidor incluye su estado de alarma y lo envía al instante cuando cambia, de modo que el buzzer suena en los dos nodos.
 4. **Gestión de fallos:** Si no llega ningún latido durante más de 3500 ms, el nodo declara que su par no está disponible, apaga el láser y cambia a la vigilancia ultrasónica autónoma. Esto aplica tanto al líder como al seguidor.
-5. **Operación autónoma:** Un objeto a menos de 80 cm activa la alarma. El botón de GPIO 12 permite iniciar una nueva búsqueda.
+5. **Operación autónoma:** Un objeto a menos de 80 cm activa la alarma.
+
+## Calibración y alineación
+
+El botón de GPIO 12 pone el nodo en **modo calibración**. Sirve para medir la LDR de cada nodo y para alinear los haces:
+
+1. **Pulsa el botón en los dos nodos.** Cada uno sale del clúster y enciende su láser, de modo que los dos haces quedan encendidos a la vez.
+2. **Fase 1/2 (haz recibido):** la pantalla muestra en grande la lectura de la LDR y una barra con una marca en el umbral actual. Mueve el láser del otro nodo hasta que la lectura sea máxima y pulsa el botón.
+3. **Fase 2/2 (haz cortado):** tapa el haz y pulsa el botón.
+4. El nodo calcula el umbral como el punto medio entre las dos lecturas y lo **guarda en la flash** (NVS), así que se conserva al reiniciar. Si la diferencia es menor de 300, muestra `ERROR` y mantiene el umbral anterior.
+5. A los 4 s (o al pulsar otra vez) vuelve a buscar par.
+
+Mientras calibra, el nodo no responde a otros nodos ni publica por MQTT. Si nunca se ha calibrado, usa el umbral por defecto de 2900.
 
 ## Monitorización por MQTT
 
@@ -94,7 +111,7 @@ Copia `DetectorLaser/secretos.example.h` como `DetectorLaser/secretos.h` y relle
 | `<prefijo>/estado` | JSON con el modo del sistema, la alarma global y un objeto por nodo (rol, MAC, sensor, lectura, láser y tiempo desde el último latido). Retenido; se publica cada segundo y al cambiar la alarma. |
 | `<prefijo>/alarma` | `1` o `0`. Retenido; se publica al cambiar. Pensado para notificaciones. |
 | `<prefijo>/nodo/<MAC>/online` | `1` al conectar. Si el nodo se cae, el broker publica `0` (último deseo o LWT). |
-| `<prefijo>/cmd` | Comandos hacia el sistema. `buscar` inicia una búsqueda de par, igual que el botón. |
+| `<prefijo>/cmd` | Comandos hacia el sistema. `buscar` inicia una búsqueda de par (también sale del modo calibración). |
 
 Para recibir avisos en el móvil, suscríbete a `<prefijo>/alarma` con una app MQTT (por ejemplo, IoT MQTT Panel o MQTT Dash) y configura una notificación cuando el valor sea `1`. Desde el PC puedes probarlo con `mosquitto_sub -h broker.hivemq.com -t '<prefijo>/#' -v`.
 
@@ -130,7 +147,7 @@ El firmware implementa el flujo descrito arriba. Diferencias y limitaciones cono
 
 - Ambos nodos envían latidos (no solo el líder), así que los dos detectan la caída del otro.
 - Un clúster se forma solo entre dos nodos; los descubrimientos de terceros se ignoran mientras hay un par enlazado.
-- Tras caer a modo autónomo, el nodo vuelve a colaborativo en cuanto el otro nodo inicia una búsqueda (por reinicio o botón).
+- En modo autónomo, el nodo envía un descubrimiento cada 5 s (`PERIODO_REBUSQUEDA_MS`). Si el enlace se pierde sin que ningún nodo se reinicie, por ejemplo por interferencias, los dos se vuelven a enlazar solos en unos segundos, sin pulsar el botón.
 
 ## Puesta en marcha
 
@@ -140,4 +157,5 @@ El firmware implementa el flujo descrito arriba. Diferencias y limitaciones cono
 4. Instala las dependencias de software indicadas arriba y crea `secretos.h` a partir de `secretos.example.h` (ver [Monitorización por MQTT](#monitorización-por-mqtt)).
 5. Sube el firmware al nodo o a los nodos ESP32.
 6. Abre el monitor serie a **115200 baudios**. El monitor serie muestra la conexión al router (IP y canal) y al broker MQTT.
-7. Al arrancar, el nodo busca un par durante tres segundos. Si lo encuentra pasa a modo colaborativo (el monitor serie muestra el rol LIDER o SEGUIDOR); si no, pasa a modo autónomo. Pulsa el botón de GPIO 12 para repetir la búsqueda.
+7. Al arrancar, el nodo busca un par durante tres segundos. Si lo encuentra pasa a modo colaborativo (el monitor serie muestra el rol LIDER o SEGUIDOR); si no, pasa a modo autónomo. Para repetir la búsqueda, envía `buscar` por MQTT o reinicia el nodo.
+8. Calibra la LDR de cada nodo y alinea los haces (ver [Calibración y alineación](#calibración-y-alineación)).
