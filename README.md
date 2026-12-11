@@ -8,6 +8,8 @@ The design uses direct **ESP-NOW** communication at the data-link layer, peer di
 
 > **Implementation status:** The firmware implements peer discovery, sticky leader election, heartbeats with timeout, and laser control. See [Current firmware and design gaps](#current-firmware-and-design-gaps) for details.
 
+> **Diagrams:** the architecture, node-to-node communication, operating modes and MQTT are diagrammed in [docs/arquitectura.md](docs/arquitectura.md) (in Spanish).
+
 ## Key Features
 
 - **Symmetric topology:** Both nodes use the same firmware; neither requires a central server.

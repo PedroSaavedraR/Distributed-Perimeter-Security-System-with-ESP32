@@ -8,6 +8,8 @@ El diseño utiliza comunicación directa mediante **ESP-NOW** en la capa de enla
 
 > **Estado de la implementación:** El firmware implementa el descubrimiento de pares, la elección de líder titular, los latidos con timeout y el control del láser. Consulta [Firmware actual y diferencias con el diseño](#firmware-actual-y-diferencias-con-el-diseño) para ver los detalles.
 
+> **Diagramas:** la arquitectura, la comunicación entre nodos, los modos de operación y MQTT están dibujados en [docs/arquitectura.md](docs/arquitectura.md).
+
 ## Características principales
 
 - **Topología simétrica:** Ambos nodos usan el mismo firmware y no necesitan un servidor central.
